@@ -1,0 +1,17 @@
+﻿{
+  "name": "whatsapp-groq-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@cacheable/node-cache": "^1.7.6",
+    "@whiskeysockets/baileys": "^6.7.24",
+    "axios": "^1.7.9",
+    "dotenv": "^16.4.7",
+    "pino": "^9.6.0",
+    "qrcode-terminal": "^0.12.0"
+  }
+}
