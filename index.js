@@ -25,8 +25,8 @@ const messageStore = new NodeCache({
   useClones: false,
 });
 const msgRetryCounterCache = new NodeCache({ stdTTL: 60 * 60, useClones: false });
-const botSentMessageIds = new Set();
-const MAX_BOT_SENT_MESSAGE_IDS = 500;
+const sentMessageIds = new Set();
+const MAX_SENT_MESSAGE_IDS = 500;
 let activeSock = null;
 let reconnectTimer = null;
 let startPromise = null;
@@ -47,6 +47,11 @@ process.on('uncaughtException', (err) => {
 
 const apiKey = process.env.GROQ_API_KEY?.trim();
 const model = process.env.GROQ_MODEL?.trim() || 'openai/gpt-oss-120b';
+
+console.log('[ENV CHECK]', {
+  GROQ_API_KEY: Boolean(apiKey),
+  GROQ_MODEL: model,
+});
 
 if (!apiKey) {
   console.warn('[CONFIG] GROQ_API_KEY belum diisi. Tambahkan API key di file .env agar bot dapat membalas dengan AI.');
@@ -73,13 +78,14 @@ function saveHistory(remoteJid, messages) {
   });
 }
 
-function extractText(message) {
-  let content = message?.message;
+function extractText(messageContent) {
+  let content = messageContent;
   while (content) {
     const wrapped = content.ephemeralMessage?.message
       ?? content.viewOnceMessage?.message
       ?? content.viewOnceMessageV2?.message
-      ?? content.deviceSentMessage?.message;
+      ?? content.deviceSentMessage?.message
+      ?? content.documentWithCaptionMessage?.message;
     if (!wrapped) break;
     content = wrapped;
   }
@@ -91,7 +97,7 @@ function extractText(message) {
     ?? '';
 }
 
-async function askGroq(messages) {
+async function tanyaGroq(messages) {
   const response = await axios.post(
     GROQ_API_URL,
     {
@@ -116,37 +122,48 @@ async function sendTrackedMessage(sock, remoteJid, content, options) {
   const messageId = sent?.key?.id;
   if (messageId) {
     if (sent.message) messageStore.set(messageId, sent.message);
-    botSentMessageIds.add(messageId);
-    if (botSentMessageIds.size > MAX_BOT_SENT_MESSAGE_IDS) {
-      botSentMessageIds.delete(botSentMessageIds.values().next().value);
+    sentMessageIds.add(messageId);
+    if (sentMessageIds.size > MAX_SENT_MESSAGE_IDS) {
+      sentMessageIds.delete(sentMessageIds.values().next().value);
     }
   }
   return sent;
 }
 
 async function handleAiPrompt(sock, remoteJid, message, prompt) {
+  let reply;
   try {
     if (!apiKey) throw new Error('GROQ_API_KEY belum diisi di file .env');
 
     const history = getHistory(remoteJid);
     const conversation = [...history, { role: 'user', content: prompt }];
-    const reply = await askGroq(conversation);
+    reply = await tanyaGroq(conversation);
     if (!reply) throw new Error('Groq API tidak mengembalikan balasan.');
 
     saveHistory(remoteJid, [
       ...conversation,
       { role: 'assistant', content: reply },
     ]);
-    await sendTrackedMessage(sock, remoteJid, { text: reply }, { quoted: message });
   } catch (err) {
-    console.error('[GROQ ERROR]', err?.response?.status, err?.response?.data || err.message);
+    console.error('[GROQ ERROR]', {
+      name: err?.name,
+      message: err?.message,
+      code: err?.code,
+      status: err?.response?.status,
+      data: err?.response?.data,
+      stack: err?.stack,
+    });
     await sendTrackedMessage(
       sock,
       remoteJid,
       { text: 'Maaf, aku sedang mengalami kendala saat membalas. Coba lagi sebentar, ya.' },
       { quoted: message },
     );
+    return;
   }
+
+  await sendTrackedMessage(sock, remoteJid, { text: reply }, { quoted: message });
+  console.log('[AI REPLY SENT]', { remoteJid });
 }
 
 function scheduleReconnect() {
@@ -176,6 +193,7 @@ async function startBot() {
       const previousSock = activeSock;
       activeSock = null;
       if (activeListeners) {
+        // Remove handlers only from the old socket; each new socket gets fresh listeners below.
         previousSock.ev.off('connection.update', activeListeners.onConnectionUpdate);
         previousSock.ev.off('messages.upsert', activeListeners.onMessagesUpsert);
         previousSock.ev.off('creds.update', activeListeners.onCredsUpdate);
@@ -232,12 +250,19 @@ async function startBot() {
         console.log(`[WHATSAPP] Koneksi ditutup. statusCode=${statusCode ?? 'tidak tersedia'}; alasan=${errorMessage}`);
         if (shuttingDown) return;
 
-        if (statusCode === DisconnectReason.loggedOut || statusCode === DisconnectReason.badSession) {
+        if (
+          statusCode === DisconnectReason.loggedOut
+          || statusCode === DisconnectReason.connectionReplaced
+          || statusCode === DisconnectReason.badSession
+        ) {
           if (reconnectTimer) clearTimeout(reconnectTimer);
           reconnectTimer = null;
           manualLoginRequired = true;
           isReconnecting = false;
-          console.error('[WHATSAPP] Sesi logout/tidak valid. Reconnect dihentikan; hapus atau tautkan ulang sesi secara manual.');
+          const reason = statusCode === DisconnectReason.connectionReplaced
+            ? 'Koneksi digantikan (440); pastikan tidak ada instance bot lain yang aktif.'
+            : 'Sesi logout/tidak valid; tautkan ulang sesi secara manual.';
+          console.error(`[WHATSAPP] ${reason} Auto-reconnect dihentikan.`);
         } else {
           scheduleReconnect();
         }
@@ -245,75 +270,64 @@ async function startBot() {
     };
     sock.ev.on('connection.update', onConnectionUpdate);
 
-    const onMessagesUpsert = ({ messages, type }) => {
-      if (type !== 'notify') return;
+    const onMessagesUpsert = async ({ messages, type }) => {
+      try {
+        if (type !== 'notify' && type !== 'append') return;
 
-      for (const message of messages) {
-        const remoteJid = message.key?.remoteJid;
-        const messageId = message.key?.id;
-        if (!remoteJid || remoteJid === 'status@broadcast') continue;
+        for (const msg of messages) {
+          const remoteJid = msg.key?.remoteJid;
+          const messageId = msg.key?.id;
+          const text = msg.message ? String(extractText(msg.message) || '').trim() : '';
 
-        if (message.messageStubType === 2) {
-          console.warn('[MESSAGE] Gagal didekripsi; sesi Signal kemungkinan tidak sinkron.', {
-            remoteJid,
-            fromMe: Boolean(message.key?.fromMe),
-            stub: 2,
-          });
-          continue;
-        }
+          if (!msg.message) continue;
+          if (remoteJid === 'status@broadcast') continue;
+          if (messageId && sentMessageIds.has(messageId)) continue;
 
-        // Cache inbound message content too, so Baileys can answer decryption retries.
-        if (messageId && message.message) messageStore.set(messageId, message.message);
+          // Cache inbound content to support Baileys message retry requests.
+          if (messageId) messageStore.set(messageId, msg.message);
 
-        const text = extractText(message).trim();
-        const aiCommand = /^\.ai(?:\s+|$)/i.test(text);
-        console.log('[MESSAGE]', {
-          remoteJid,
-          fromMe: Boolean(message.key?.fromMe),
-          messageEmpty: !message.message,
-          stub: message.messageStubType ?? null,
-          text: text.slice(0, 100),
-          aiCommand,
-        });
+          if (!text) continue;
 
-        if (messageId && botSentMessageIds.has(messageId)) continue;
-        if (!text) continue;
-
-        // Preserve the existing non-AI reset command.
-        if (text.toLowerCase() === '.reset') {
-          chatMemory.delete(remoteJid);
-          void sendTrackedMessage(
-            sock,
-            remoteJid,
-            { text: 'Riwayat obrolan sudah dihapus. Mulai lagi, ya!' },
-            { quoted: message },
-          ).catch((err) => console.error('[WHATSAPP] Gagal membalas .reset:', err));
-          continue;
-        }
-
-        const aiPrefix = /^\.ai(?:\s+|$)/i;
-        if (!aiPrefix.test(text)) continue;
-
-        console.log('[AI COMMAND]', { remoteJid, fromMe: Boolean(message.key?.fromMe), text });
-        const prompt = text.replace(aiPrefix, '').trim();
-        if (!prompt) {
-          void sendTrackedMessage(
-            sock,
-            remoteJid,
-            { text: 'Gunakan format: .ai <pertanyaan>' },
-            { quoted: message },
-          ).catch((err) => console.error('[WHATSAPP] Gagal mengirim petunjuk .ai:', err));
-          continue;
-        }
-
-        void (async () => {
-          await sock.sendPresenceUpdate('composing', remoteJid).catch(() => {});
-          try {
-            await handleAiPrompt(sock, remoteJid, message, prompt);
-          } finally {
-            await sock.sendPresenceUpdate('paused', remoteJid).catch(() => {});
+          if (text.toLowerCase() === '.reset') {
+            chatMemory.delete(remoteJid);
+            console.log('[RESET TRIGGER]', { remoteJid, fromMe: Boolean(msg.key?.fromMe) });
+            void sendTrackedMessage(
+              sock,
+              remoteJid,
+              { text: 'Riwayat obrolan sudah dihapus. Mulai lagi, ya!' },
+              { quoted: msg },
+            )
+              .then(() => console.log('[RESET REPLY SENT]', { remoteJid }))
+              .catch((err) => console.error('[HANDLER ERROR]', err));
+            continue;
           }
-        })().catch((err) => console.error('[AI COMMAND] Gagal memproses perintah:', err));
+
+          const aiPrefix = /^\.ai(?:\s+|$)/i;
+          if (!aiPrefix.test(text)) continue;
+
+          console.log('[AI TRIGGER]', { remoteJid, fromMe: Boolean(msg.key?.fromMe) });
+          const prompt = text.replace(aiPrefix, '').trim();
+          if (!prompt) {
+            void sendTrackedMessage(
+              sock,
+              remoteJid,
+              { text: 'Gunakan format: .ai <pertanyaan>' },
+              { quoted: msg },
+            ).catch((err) => console.error('[HANDLER ERROR]', err));
+            continue;
+          }
+
+          void (async () => {
+            await sock.sendPresenceUpdate('composing', remoteJid).catch(() => {});
+            try {
+              await handleAiPrompt(sock, remoteJid, msg, prompt);
+            } finally {
+              await sock.sendPresenceUpdate('paused', remoteJid).catch(() => {});
+            }
+          })().catch((err) => console.error('[HANDLER ERROR]', err));
+        }
+      } catch (err) {
+        console.error('[HANDLER ERROR]', err);
       }
     };
     sock.ev.on('messages.upsert', onMessagesUpsert);
