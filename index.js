@@ -14,6 +14,7 @@ import NodeCache from '@cacheable/node-cache';
 
 const AUTH_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'session');
 const MAX_HISTORY_MESSAGES = 8;
+const MAX_CACHED_MESSAGES = 1_000;
 const MEMORY_TTL_MS = 15 * 60 * 1000;
 const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 const AI_REQUEST_TIMEOUT_MS = 20_000;
@@ -36,6 +37,19 @@ let shuttingDown = false;
 let manualLoginRequired = false;
 let activeSaveCreds = null;
 let activeListeners = null;
+
+// libsignal writes large ratchet/session objects directly to the global console.
+// Filter only these known diagnostic lines; keep application logs and errors intact.
+for (const method of ['info', 'log']) {
+  const original = console[method].bind(console);
+  console[method] = (...args) => {
+    const first = args[0];
+    if (typeof first === 'string'
+      && /^(?:Closing session:|Closing stale open session)/i.test(first.trim())) return;
+    if (args.some((value) => value?.constructor?.name === 'SessionEntry')) return;
+    original(...args);
+  };
+}
 
 process.on('unhandledRejection', (reason) => {
   console.error('[UNHANDLED REJECTION]', reason);
@@ -121,13 +135,30 @@ async function sendTrackedMessage(sock, remoteJid, content, options) {
   const sent = await sock.sendMessage(remoteJid, content, options);
   const messageId = sent?.key?.id;
   if (messageId) {
-    if (sent.message) messageStore.set(messageId, sent.message);
+    if (sent.message) cacheMessage(messageId, sent.message);
     sentMessageIds.add(messageId);
     if (sentMessageIds.size > MAX_SENT_MESSAGE_IDS) {
       sentMessageIds.delete(sentMessageIds.values().next().value);
     }
   }
   return sent;
+}
+
+function cacheMessage(messageId, message) {
+  if (!messageId || !message) return;
+  if (!messageStore.has(messageId) && messageStore.keys().length >= MAX_CACHED_MESSAGES) {
+    const [oldestKey] = messageStore.keys();
+    if (oldestKey) messageStore.del(oldestKey);
+  }
+  messageStore.set(messageId, message);
+}
+
+function detachSocketListeners(sock) {
+  if (!sock || activeListeners?.sock !== sock) return;
+  sock.ev.off('connection.update', activeListeners.onConnectionUpdate);
+  sock.ev.off('messages.upsert', activeListeners.onMessagesUpsert);
+  sock.ev.off('creds.update', activeListeners.onCredsUpdate);
+  activeListeners = null;
 }
 
 async function handleAiPrompt(sock, remoteJid, message, prompt) {
@@ -169,7 +200,8 @@ async function handleAiPrompt(sock, remoteJid, message, prompt) {
 function scheduleReconnect() {
   if (shuttingDown || manualLoginRequired || reconnectTimer || startPromise) return;
   reconnectAttempts += 1;
-  const delay = Math.min(60_000, 2_000 * (2 ** Math.min(reconnectAttempts - 1, 5))) + Math.floor(Math.random() * 1000);
+  const backoff = Math.min(60_000, 3_000 * (2 ** Math.min(reconnectAttempts - 1, 5)));
+  const delay = Math.min(60_000, backoff + Math.floor(Math.random() * 2_001));
   isReconnecting = true;
   console.log(`[WHATSAPP] Reconnect ke-${reconnectAttempts} dalam ${Math.ceil(delay / 1000)} detik...`);
   reconnectTimer = setTimeout(() => {
@@ -182,6 +214,8 @@ function scheduleReconnect() {
 async function startBot() {
   if (shuttingDown || manualLoginRequired || startPromise || isReconnecting) return startPromise;
 
+  console.log('[BOT] Menghubungkan ke WhatsApp...');
+
   startPromise = (async () => {
     isReconnecting = true;
     if (reconnectTimer) {
@@ -192,13 +226,8 @@ async function startBot() {
     if (activeSock) {
       const previousSock = activeSock;
       activeSock = null;
-      if (activeListeners) {
-        // Remove handlers only from the old socket; each new socket gets fresh listeners below.
-        previousSock.ev.off('connection.update', activeListeners.onConnectionUpdate);
-        previousSock.ev.off('messages.upsert', activeListeners.onMessagesUpsert);
-        previousSock.ev.off('creds.update', activeListeners.onCredsUpdate);
-        activeListeners = null;
-      }
+      // Remove handlers only from the old socket; each new socket gets fresh listeners below.
+      detachSocketListeners(previousSock);
       try {
         previousSock.end?.();
       } catch (err) {
@@ -241,28 +270,34 @@ async function startBot() {
       if (connection === 'open') {
         reconnectAttempts = 0;
         isReconnecting = false;
-        console.log('Bot terhubung ke WhatsApp.');
+        const account = sock.user?.id || 'tidak tersedia';
+        const localTime = new Date().toLocaleString('id-ID');
+        console.log([
+          '========================================',
+          '[BOT READY] Bot WhatsApp aktif & siap dipakai!',
+          `Akun   : ${account}`,
+          `Model  : ${model}`,
+          'Trigger: .ai <pertanyaan>',
+          `Waktu  : ${localTime}`,
+          '========================================',
+        ].join('\n'));
       }
       if (connection === 'close') {
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         if (sock !== activeSock) return;
         const errorMessage = lastDisconnect?.error?.message || 'Alasan tidak tersedia';
-        console.log(`[WHATSAPP] Koneksi ditutup. statusCode=${statusCode ?? 'tidak tersedia'}; alasan=${errorMessage}`);
+        const reason = DisconnectReason[statusCode] || 'disconnect tidak dikenal';
+        console.log(`[WHATSAPP] Koneksi ditutup. statusCode=${statusCode ?? 'tidak tersedia'} (${reason}); alasan=${errorMessage}`);
         if (shuttingDown) return;
 
-        if (
-          statusCode === DisconnectReason.loggedOut
-          || statusCode === DisconnectReason.connectionReplaced
-          || statusCode === DisconnectReason.badSession
-        ) {
+        activeSock = null;
+        detachSocketListeners(sock);
+        if (statusCode === DisconnectReason.loggedOut) {
           if (reconnectTimer) clearTimeout(reconnectTimer);
           reconnectTimer = null;
           manualLoginRequired = true;
           isReconnecting = false;
-          const reason = statusCode === DisconnectReason.connectionReplaced
-            ? 'Koneksi digantikan (440); pastikan tidak ada instance bot lain yang aktif.'
-            : 'Sesi logout/tidak valid; tautkan ulang sesi secara manual.';
-          console.error(`[WHATSAPP] ${reason} Auto-reconnect dihentikan.`);
+          console.error('[WHATSAPP] Sesi logout (401). Auto-reconnect dihentikan; tautkan ulang sesi secara manual. Folder sesi tidak dihapus.');
         } else {
           scheduleReconnect();
         }
@@ -277,16 +312,41 @@ async function startBot() {
         for (const msg of messages) {
           const remoteJid = msg.key?.remoteJid;
           const messageId = msg.key?.id;
-          const text = msg.message ? String(extractText(msg.message) || '').trim() : '';
 
-          if (!msg.message) continue;
-          if (remoteJid === 'status@broadcast') continue;
-          if (messageId && sentMessageIds.has(messageId)) continue;
+          if (!msg.message) {
+            console.log('[WHATSAPP] Pesan dilewati: isi kosong/stub.', {
+              remoteJid,
+              fromMe: Boolean(msg.key?.fromMe),
+              stub: msg.messageStubType ?? null,
+            });
+            continue;
+          }
+          if (remoteJid === 'status@broadcast') {
+            console.log('[WHATSAPP] Pesan status dilewati.');
+            continue;
+          }
+          if (messageId && sentMessageIds.has(messageId)) {
+            console.log('[WHATSAPP] Pesan keluaran bot dilewati.', { remoteJid, messageId });
+            continue;
+          }
 
           // Cache inbound content to support Baileys message retry requests.
-          if (messageId) messageStore.set(messageId, msg.message);
+          if (messageId) cacheMessage(messageId, msg.message);
 
-          if (!text) continue;
+          const text = String(extractText(msg.message) || '').trim();
+          if (!text) {
+            console.log('[WHATSAPP] Pesan diterima tanpa teks yang didukung.', {
+              remoteJid,
+              fromMe: Boolean(msg.key?.fromMe),
+            });
+            continue;
+          }
+
+          console.log('[MSG IN]', {
+            remoteJid,
+            fromMe: Boolean(msg.key?.fromMe),
+            text: text.slice(0, 100),
+          });
 
           if (text.toLowerCase() === '.reset') {
             chatMemory.delete(remoteJid);
@@ -331,8 +391,18 @@ async function startBot() {
       }
     };
     sock.ev.on('messages.upsert', onMessagesUpsert);
-    activeListeners = { onConnectionUpdate, onMessagesUpsert, onCredsUpdate };
+    activeListeners = { sock, onConnectionUpdate, onMessagesUpsert, onCredsUpdate };
   })().catch((err) => {
+    const failedSock = activeSock;
+    if (failedSock) {
+      activeSock = null;
+      detachSocketListeners(failedSock);
+      try {
+        failedSock.end?.();
+      } catch (closeErr) {
+        console.warn('[WHATSAPP] Gagal menutup socket setelah inisialisasi gagal:', closeErr.message);
+      }
+    }
     isReconnecting = false;
     console.error('[WHATSAPP] Gagal menginisialisasi koneksi:', err);
     throw err;
@@ -354,12 +424,7 @@ async function gracefulShutdown(signal) {
   const sock = activeSock;
   activeSock = null;
   if (sock) {
-    if (activeListeners) {
-      sock.ev.off('connection.update', activeListeners.onConnectionUpdate);
-      sock.ev.off('messages.upsert', activeListeners.onMessagesUpsert);
-      sock.ev.off('creds.update', activeListeners.onCredsUpdate);
-      activeListeners = null;
-    }
+    detachSocketListeners(sock);
     // Save the latest credentials before closing the transport.
     await activeSaveCreds?.();
     await sock.end?.();
